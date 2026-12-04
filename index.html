@@ -147,6 +147,22 @@
 </div>
 
 <script>
+/* Muestra en pantalla cualquier error (incluso si el CONFIG quedó mal escrito) */
+(function () {
+  function show(t) {
+    var m = document.getElementById("msg");
+    if (m) m.innerHTML = '<div class="msg err"><b>Error:</b> ' + String(t).replace(/</g, "&lt;") + "</div>";
+  }
+  window.addEventListener("error", function (e) {
+    show((e.message || "Error desconocido") + (e.lineno ? " (línea " + e.lineno + ")" : "") +
+      ". Si recién editaste el CONFIG, revisá comillas y comas.");
+  });
+  window.addEventListener("unhandledrejection", function (e) {
+    show((e.reason && e.reason.message) || e.reason || "Error desconocido");
+  });
+})();
+</script>
+<script>
 /* =================== CONFIG =================== */
 const CONFIG = {
   // ID de aplicación (cliente) que te da Azure al registrar la app
@@ -190,7 +206,7 @@ function tipoSel() {
 function folderName() {
   const obra = cleanName($("obra").value);
   const fecha = $("fecha").value || todayISO();
-  return obra ? `${obra}_${fecha}` : "";
+  return obra ? `${obra} / ${fecha}` : "";
 }
 function escapeHtml(s) {
   return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -205,18 +221,66 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function account() {
   return msalApp.getActiveAccount() || msalApp.getAllAccounts()[0] || null;
 }
+class ReauthError extends Error {}
+async function reauth() {
+  // Antes de salir a Microsoft, guardamos las fotos pendientes para recuperarlas al volver.
+  await savePending().catch((e) => console.error(e));
+  showMsg("Renovando la sesión de Microsoft… tus fotos quedan guardadas.", "info");
+  const acc = account();
+  if (acc) await msalApp.acquireTokenRedirect({ scopes: SCOPES, account: acc });
+  else await msalApp.loginRedirect({ scopes: SCOPES });
+  throw new ReauthError("Renovando sesión…");
+}
 async function getToken() {
   const acc = account();
-  if (!acc) { await msalApp.loginRedirect({ scopes: SCOPES }); throw new Error("Redirigiendo al inicio de sesión…"); }
+  if (!acc) return reauth();
   try {
     const r = await msalApp.acquireTokenSilent({ scopes: SCOPES, account: acc });
     return r.accessToken;
   } catch (e) {
-    if (e instanceof msal.InteractionRequiredAuthError) {
-      await msalApp.acquireTokenRedirect({ scopes: SCOPES, account: acc });
-    }
-    throw e;
+    // La sesión venció (pasa cada ~24 h, sobre todo en iPhone): volver a iniciar sesión.
+    console.warn("Renovación silenciosa falló:", e);
+    return reauth();
   }
+}
+async function warmToken() {
+  // Se llama al abrir la app: si la sesión venció, se renueva ANTES de elegir fotos.
+  if (!account() || uploading) return;
+  try { await getToken(); } catch (e) { if (!(e instanceof ReauthError)) console.error(e); }
+}
+
+/* ---------- fotos pendientes (sobreviven al reinicio de sesión) ---------- */
+function idb() {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open("fotosObra", 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("pend");
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+}
+async function idbDo(mode, fn) {
+  const db = await idb();
+  return new Promise((res, rej) => {
+    const tx = db.transaction("pend", mode);
+    const out = fn(tx.objectStore("pend"));
+    tx.oncomplete = () => res(out && out.result);
+    tx.onerror = () => rej(tx.error);
+  });
+}
+async function savePending() {
+  const files = photos.filter((p) => p.status !== "done").map((p) => p.file);
+  if (!files.length) return;
+  const data = { files, obra: $("obra").value, fecha: $("fecha").value, tipo: tipoSel(), when: Date.now() };
+  await idbDo("readwrite", (st) => st.put(data, "lote"));
+}
+async function loadPending() {
+  try {
+    const data = await idbDo("readonly", (st) => st.get("lote"));
+    await idbDo("readwrite", (st) => st.delete("lote"));
+    if (!data || !data.files || !data.files.length) return null;
+    if (Date.now() - data.when > 2 * 3600 * 1000) return null; // descartar si es muy viejo
+    return data;
+  } catch (e) { console.error(e); return null; }
 }
 async function graph(path, opts = {}) {
   const token = await getToken();
@@ -242,8 +306,16 @@ async function getSharedFolder(tipo) {
   sharedFolders[tipo] = { driveId: it.parentReference.driveId, id: it.id, name: it.name };
   return sharedFolders[tipo];
 }
-async function ensureSubfolder(name, tipo) {
-  const { driveId, id } = await getSharedFolder(tipo);
+async function ensureFolderPath(tipo, names) {
+  // Crea (si no existen) las carpetas anidadas: raíz / names[0] / names[1] ...
+  const { id } = await getSharedFolder(tipo);
+  let parent = id;
+  for (const n of names) parent = await ensureSubfolder(n, tipo, parent);
+  return parent;
+}
+async function ensureSubfolder(name, tipo, parentId) {
+  const { driveId } = await getSharedFolder(tipo);
+  const id = parentId;
   const getIt = () => graph(`/drives/${driveId}/items/${id}:/${encodeURIComponent(name)}`);
   let res = await getIt();
   if (res.ok) return (await res.json()).id;
@@ -342,7 +414,7 @@ async function doUpload() {
   let ok = 0, fail = 0;
   try {
     showMsg("Preparando carpeta…", "info");
-    const folderId = await ensureSubfolder(fn, tipo);
+    const folderId = await ensureFolderPath(tipo, [obra, fecha]);
     const t = new Date();
     const hhmm = String(t.getHours()).padStart(2, "0") + String(t.getMinutes()).padStart(2, "0") + String(t.getSeconds()).padStart(2, "0");
     const queue = photos.filter((p) => p.status !== "done");
@@ -356,13 +428,14 @@ async function doUpload() {
         await uploadFile(p.file, tipo, folderId, name, (f) => (bar.style.width = Math.round(f * 100) + "%"));
         p.status = "done"; p.el.classList.add("done"); ok++;
       } catch (e) {
+        if (e instanceof ReauthError) throw e;
         console.error(e);
         p.status = "fail"; p.el.classList.add("fail"); bar.style.width = "0"; fail++;
       }
     }
     rememberObra(obra);
     if (fail === 0) {
-      showMsg(`✓ ${ok} foto${ok === 1 ? "" : "s"} guardada${ok === 1 ? "" : "s"} en <b>${escapeHtml(sharedFolders[tipo].name)} /${escapeHtml(fn)}</b>`, "ok");
+      showMsg(`✓ ${ok} foto${ok === 1 ? "" : "s"} guardada${ok === 1 ? "" : "s"} en <b>${escapeHtml(sharedFolders[tipo].name)} / ${escapeHtml(fn)}</b>`, "ok");
       setTimeout(() => { // limpia las ya subidas
         photos.filter((p) => p.status === "done").forEach((p) => { URL.revokeObjectURL(p.url); p.el.remove(); });
         photos = photos.filter((p) => p.status !== "done"); refresh();
@@ -371,6 +444,7 @@ async function doUpload() {
       showMsg(`Se subieron ${ok}, fallaron ${fail} (marcadas en rojo). Revisá la señal y tocá “Subir” de nuevo.`, "err");
     }
   } catch (e) {
+    if (e instanceof ReauthError) return; // la página se va a Microsoft y vuelve sola
     console.error(e);
     showMsg(escapeHtml(e.message || String(e)), "err");
   } finally {
@@ -401,10 +475,24 @@ async function init() {
     $("setup").classList.remove("hidden");
     return;
   }
+  if (window.location.protocol === "file:") {
+    showMsg("Estás abriendo el archivo desde la computadora. Tiene que abrirse desde la dirección de GitHub Pages (https://…github.io/…).", "err");
+    return;
+  }
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(CONFIG.clientId.trim())) {
+    showMsg("El <b>clientId</b> no tiene el formato correcto. Tiene que ser como 1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d (el “Id. de aplicación (cliente)”).", "err");
+    return;
+  }
+  for (const [t, l] of Object.entries(CONFIG.carpetas)) {
+    if (!/^https:\/\//i.test(l.trim())) {
+      showMsg(`El link de <b>${TIPOS[t]}</b> no es válido. Tiene que empezar con https://`, "err");
+      return;
+    }
+  }
   if (typeof msal === "undefined") { showMsg("No se pudo cargar la librería de Microsoft. Revisá la conexión.", "err"); return; }
 
   msalApp = new msal.PublicClientApplication({
-    auth: { clientId: CONFIG.clientId, authority: "https://login.microsoftonline.com/common", redirectUri: REDIRECT_URI },
+    auth: { clientId: CONFIG.clientId.trim(), authority: "https://login.microsoftonline.com/common", redirectUri: REDIRECT_URI },
     cache: { cacheLocation: "localStorage" },
   });
   try {
@@ -437,8 +525,28 @@ async function init() {
   renderRecent();
   renderAccount();
   refresh();
+
+  if (account()) {
+    const pend = await loadPending();
+    if (pend) {
+      $("obra").value = pend.obra || "";
+      if (pend.fecha) $("fecha").value = pend.fecha;
+      if (TIPOS[pend.tipo]) $("t-" + pend.tipo).checked = true;
+      addFiles(pend.files);
+      showMsg("Sesión renovada. Continuando la subida de tus fotos…", "info");
+      doUpload();
+    } else {
+      warmToken();
+    }
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && !photos.length) warmToken();
+  });
 }
-init();
+init().catch((e) => {
+  console.error(e);
+  showMsg("Error al iniciar: " + escapeHtml((e && e.message) || String(e)), "err");
+});
 </script>
 </body>
 </html>
